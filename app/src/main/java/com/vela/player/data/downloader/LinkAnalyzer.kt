@@ -76,12 +76,25 @@ class LinkAnalyzer(
                 DownloadPlatform.DAILYMOTION -> "Dailymotion Video"
                 DownloadPlatform.UNSUPPORTED -> "Media"
             }
-            val options = listOf(
-                DownloadOption.VIDEO_360P,
-                DownloadOption.VIDEO_720P,
-                DownloadOption.VIDEO_1080P,
-                DownloadOption.AUDIO_ONLY
-            )
+            val sourceFormats = info.formats.orEmpty().map { format ->
+                SourceFormat(
+                    formatId = format.formatId,
+                    ext = format.ext,
+                    width = format.width,
+                    height = format.height,
+                    fps = format.fps,
+                    vcodec = format.vcodec,
+                    acodec = format.acodec,
+                    tbr = format.tbr,
+                    abr = format.abr,
+                    fileSize = format.fileSize,
+                    fileSizeApprox = format.fileSizeApproximate,
+                    formatNote = format.formatNote
+                )
+            }
+            val choices = FormatCatalog.buildChoices(sourceFormats).ifEmpty {
+                fallbackChoices(info.height, info.width)
+            }
 
             // For Instagram posts, also probe if there are carousel images we can offer
             val extraImages = if (platform == DownloadPlatform.INSTAGRAM && url.contains("/p/")) {
@@ -97,7 +110,7 @@ class LinkAnalyzer(
                 author = info.uploader,
                 thumbnailUrl = info.thumbnail,
                 durationSec = info.duration.toLong().coerceAtLeast(0L),
-                availableOptions = if (extraImages.isNotEmpty()) options + DownloadOption.IMAGE_ORIGINAL else options,
+                formatChoices = if (extraImages.isNotEmpty()) choices + FormatCatalog.imageChoice() else choices,
                 imageUrls = extraImages,
                 streamUrl = if (platform == DownloadPlatform.DAILYMOTION) resolveStreamUrl(info) else null,
                 streamHeaders = if (platform == DownloadPlatform.DAILYMOTION) resolveStreamHeaders(info) else emptyMap()
@@ -122,7 +135,7 @@ class LinkAnalyzer(
                         title = extracted.title,
                         author = extracted.author,
                         thumbnailUrl = extracted.imageUrls.firstOrNull(),
-                        availableOptions = listOf(DownloadOption.IMAGE_ORIGINAL),
+                        formatChoices = listOf(FormatCatalog.imageChoice()),
                         imageUrls = extracted.imageUrls
                     )
                 }
@@ -214,21 +227,60 @@ class LinkAnalyzer(
         return headers
     }
 
+    private fun fallbackChoices(height: Int, width: Int): List<DownloadFormatChoice> {
+        val short = listOf(width, height).filter { it > 0 }.minOrNull() ?: return emptyList()
+        return listOf(
+            DownloadFormatChoice(
+                id = "v-fallback-$short",
+                kind = DownloadFormatKind.VIDEO,
+                label = "${short}p",
+                subtitle = if (width > 0 && height > 0) "${width}×${height}" else "${short}p",
+                formatSelector = "bestvideo[height<=?$height]+bestaudio/best[height<=?$height]",
+                shortSide = short,
+                width = width.takeIf { it > 0 },
+                height = height.takeIf { it > 0 }
+            )
+        )
+    }
+
     companion object {
         private val dailymotionVideoId =
             Regex("""(?:dailymotion\.com/(?:embed/)?video/|dai\.ly/)([a-z0-9]+)""", RegexOption.IGNORE_CASE)
         private val dailymotionGeoVideoParam =
             Regex("""[?&]video=([a-z0-9]+)""", RegexOption.IGNORE_CASE)
 
-        /** Pure platform detection, kept free of Android types so it is unit-testable. */
+        /**
+         * Pure platform detection, kept free of Android types so it is unit-testable.
+         * Matches on the URL host (exact domain or a subdomain), never on a substring of
+         * the path, so a link like https://evil.tld/instagram.com/p/x is not treated as Instagram.
+         */
         fun detectPlatformFromUrl(url: String): DownloadPlatform {
-            val lower = url.lowercase()
+            val host = hostOf(url) ?: return DownloadPlatform.UNSUPPORTED
             return when {
-                lower.contains("youtube.com/") || lower.contains("youtu.be/") -> DownloadPlatform.YOUTUBE
-                lower.contains("instagram.com/") || lower.contains("instagr.am/") -> DownloadPlatform.INSTAGRAM
-                lower.contains("dailymotion.com/") || lower.contains("dai.ly/") -> DownloadPlatform.DAILYMOTION
+                hostMatches(host, "youtube.com") || hostMatches(host, "youtu.be") ||
+                    hostMatches(host, "youtube-nocookie.com") -> DownloadPlatform.YOUTUBE
+                hostMatches(host, "instagram.com") || hostMatches(host, "instagr.am") ->
+                    DownloadPlatform.INSTAGRAM
+                hostMatches(host, "dailymotion.com") || hostMatches(host, "dai.ly") ->
+                    DownloadPlatform.DAILYMOTION
                 else -> DownloadPlatform.UNSUPPORTED
             }
+        }
+
+        /** True when [host] is exactly [domain] or a subdomain of it. */
+        fun hostMatches(host: String, domain: String): Boolean {
+            val h = host.lowercase().trimEnd('.')
+            val d = domain.lowercase()
+            return h == d || h.endsWith(".$d")
+        }
+
+        fun hostOf(url: String): String? {
+            val trimmed = url.trim()
+            val candidate = if ("://" in trimmed) trimmed else "https://$trimmed"
+            return runCatching { java.net.URI(candidate).host }.getOrNull()
+                ?.lowercase()
+                ?.trimEnd('.')
+                ?.takeIf { it.isNotBlank() }
         }
 
         /**

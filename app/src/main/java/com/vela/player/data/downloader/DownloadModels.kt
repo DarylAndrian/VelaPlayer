@@ -7,24 +7,30 @@ enum class DownloadPlatform(val label: String) {
     UNSUPPORTED("Unsupported")
 }
 
-enum class DownloadOption(
+enum class DownloadFormatKind {
+    VIDEO,
+    AUDIO_ONLY,
+    IMAGE
+}
+
+data class DownloadFormatChoice(
     val id: String,
+    val kind: DownloadFormatKind,
     val label: String,
     val subtitle: String,
-    val maxHeight: Int? = null,
-    val isAudioOnly: Boolean = false,
-    val isImage: Boolean = false
+    val formatSelector: String,
+    val shortSide: Int? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val fps: Int? = null,
+    val vcodec: String? = null,
+    val acodec: String? = null,
+    val container: String? = null,
+    val bitrateKbps: Int? = null,
+    val estimatedBytes: Long? = null
 ) {
-    VIDEO_360P("360", "360p", "Compact MP4", maxHeight = 360),
-    VIDEO_720P("720", "720p HD", "Balanced MP4", maxHeight = 720),
-    VIDEO_1080P("1080", "1080p Full HD", "High quality MP4", maxHeight = 1080),
-    AUDIO_ONLY("AUDIO", "Audio Only", "M4A soundtrack", isAudioOnly = true),
-    IMAGE_ORIGINAL("IMAGE", "Save Image(s)", "Original resolution JPG", isImage = true);
-
-    companion object {
-        fun fromId(id: String): DownloadOption =
-            entries.firstOrNull { it.id == id } ?: VIDEO_720P
-    }
+    val isAudioOnly: Boolean get() = kind == DownloadFormatKind.AUDIO_ONLY
+    val isImage: Boolean get() = kind == DownloadFormatKind.IMAGE
 }
 
 data class AnalyzedMedia(
@@ -34,7 +40,7 @@ data class AnalyzedMedia(
     val author: String? = null,
     val thumbnailUrl: String? = null,
     val durationSec: Long = 0L,
-    val availableOptions: List<DownloadOption> = emptyList(),
+    val formatChoices: List<DownloadFormatChoice> = emptyList(),
     val imageUrls: List<String> = emptyList(),
     val requiresInstagramLogin: Boolean = false,
     val errorMessage: String? = null,
@@ -56,7 +62,7 @@ data class DownloadJob(
     val title: String,
     val sourceUrl: String,
     val platform: DownloadPlatform,
-    val option: DownloadOption,
+    val choice: DownloadFormatChoice,
     val thumbnailUrl: String? = null,
     val imageUrls: List<String> = emptyList(),
     val progress: Float = 0f,

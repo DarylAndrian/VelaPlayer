@@ -13,14 +13,11 @@ android {
     defaultConfig {
         applicationId = "com.vela.player"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        targetSdk = 36
+        versionCode = 4
+        versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary = true
-        }
     }
 
     buildTypes {
@@ -57,6 +54,24 @@ android {
         buildConfig = true
     }
 
+    androidComponents {
+        onVariants(selector().all()) { variant ->
+            variant.outputs.forEach { output ->
+                val abi = output.filters
+                    .find { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }
+                    ?.identifier
+                val offset = when (abi) {
+                    "armeabi-v7a" -> 1
+                    "arm64-v8a" -> 2
+                    "x86_64" -> 3
+                    else -> 0
+                }
+                val base = output.versionCode.orNull ?: 4
+                output.versionCode.set(base * 10 + offset)
+            }
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -71,6 +86,10 @@ kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {

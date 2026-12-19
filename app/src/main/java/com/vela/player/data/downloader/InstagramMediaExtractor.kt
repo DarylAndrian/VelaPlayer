@@ -27,16 +27,25 @@ class InstagramMediaExtractor(
         .followRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .addNetworkInterceptor(InstagramCookieInterceptor(cookieStore))
         .build()
 
     suspend fun extractImages(rawUrl: String): ExtractedInstagramImages = withContext(Dispatchers.IO) {
+        if (LinkAnalyzer.detectPlatformFromUrl(rawUrl) != DownloadPlatform.INSTAGRAM) {
+            return@withContext ExtractedInstagramImages(
+                title = "Instagram Media",
+                author = null,
+                imageUrls = emptyList(),
+                requiresLogin = false
+            )
+        }
         val cleanUrl = rawUrl.substringBefore("?").trimEnd('/')
         val cookieHeader = cookieStore.getCookieHeaderForHttp()
 
         // 1. Try Instagram JSON endpoint with session cookies if available
         val jsonAttempt = runCatching {
             val jsonUrl = "$cleanUrl/?__a=1&__d=dis"
-            val req = buildRequest(jsonUrl, cookieHeader, acceptJson = true)
+            val req = buildRequest(jsonUrl, acceptJson = true)
             client.newCall(req).execute().use { resp ->
                 if (resp.code == 401 || resp.code == 403 || resp.request.url.encodedPath.contains("/accounts/login")) {
                     return@runCatching ExtractedInstagramImages(
@@ -61,7 +70,7 @@ class InstagramMediaExtractor(
 
         // 2. Fallback: fetch page HTML and parse embedded JSON / OpenGraph og:image
         val htmlAttempt = runCatching {
-            val req = buildRequest("$cleanUrl/", cookieHeader, acceptJson = false)
+            val req = buildRequest("$cleanUrl/", acceptJson = false)
             client.newCall(req).execute().use { resp ->
                 val finalPath = resp.request.url.encodedPath
                 if (finalPath.contains("/accounts/login")) {
@@ -85,27 +94,40 @@ class InstagramMediaExtractor(
         )
     }
 
-    suspend fun downloadImageToFile(imageUrl: String, targetFile: File): Boolean = withContext(Dispatchers.IO) {
+    suspend fun downloadImageToFile(imageUrl: String, targetWithoutExt: File): File? = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder()
                 .url(imageUrl)
                 .header("User-Agent", MOBILE_USER_AGENT)
-                .apply {
-                    cookieStore.getCookieHeaderForHttp()?.let { header("Cookie", it) }
-                }
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
-                val bytes = resp.body?.bytes() ?: return@use false
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
+                val ext = extensionForContentType(resp.header("Content-Type"), imageUrl)
+                val targetFile = File(targetWithoutExt.parentFile, "${targetWithoutExt.name}.$ext")
                 targetFile.parentFile?.mkdirs()
                 targetFile.writeBytes(bytes)
-                true
+                targetFile
             }
-        }.getOrDefault(false)
+        }.getOrNull()
     }
 
-    private fun buildRequest(url: String, cookieHeader: String?, acceptJson: Boolean): Request {
+    private fun extensionForContentType(contentType: String?, url: String): String {
+        val type = contentType?.lowercase().orEmpty()
+        return when {
+            "png" in type -> "png"
+            "webp" in type -> "webp"
+            "heic" in type || "heif" in type -> "heic"
+            "gif" in type -> "gif"
+            "jpeg" in type || "jpg" in type -> "jpg"
+            url.contains(".png", ignoreCase = true) -> "png"
+            url.contains(".webp", ignoreCase = true) -> "webp"
+            else -> "jpg"
+        }
+    }
+
+    private fun buildRequest(url: String, acceptJson: Boolean): Request {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", MOBILE_USER_AGENT)
@@ -116,9 +138,6 @@ class InstagramMediaExtractor(
             builder.header("Accept", "application/json")
         } else {
             builder.header("Accept", "text/html,application/xhtml+xml")
-        }
-        if (!cookieHeader.isNullOrBlank()) {
-            builder.header("Cookie", cookieHeader)
         }
         return builder.build()
     }

@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import com.vela.player.MainActivity
 import com.vela.player.R
 import com.vela.player.VelaPlayerApp
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Foreground service keeping yt-dlp / ffmpeg / OkHttp downloads alive reliably
@@ -22,18 +23,23 @@ import com.vela.player.VelaPlayerApp
  */
 class DownloadForegroundService : Service() {
 
+    private var lastStartId: Int = 0
+    private val lastNotifyAtMs = ConcurrentHashMap<String, Long>()
+
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         val jobId = intent?.getStringExtra(EXTRA_JOB_ID)
         val initialNotification = buildNotification(
             title = "VelaPlayer Download",
             subtitle = "Preparing download...",
             progress = 0,
-            indeterminate = true
+            indeterminate = true,
+            ongoing = true
         )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -50,32 +56,65 @@ class DownloadForegroundService : Service() {
             val repo = (application as VelaPlayerApp).downloadRepository
             repo.executeJob(
                 jobId = jobId,
-                onProgressNotify = { job ->
-                    val nm = getSystemService(NotificationManager::class.java)
-                    nm?.notify(
-                        NOTIFICATION_ID,
-                        buildNotification(
-                            title = job.title,
-                            subtitle = "${job.option.label} • ${job.statusDetail}",
-                            progress = job.progress.toInt().coerceIn(0, 100),
-                            indeterminate = job.status == DownloadStatus.QUEUED || job.status == DownloadStatus.MERGING
-                        )
-                    )
-                },
+                onProgressNotify = { job -> notifyJob(job, force = false) },
                 onAllIdle = {
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopSelf(lastStartId)
                 }
             )
         } else {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
         }
 
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun notifyJob(job: DownloadJob, force: Boolean) {
+        val now = System.currentTimeMillis()
+        val terminal = job.status == DownloadStatus.COMPLETED || job.status == DownloadStatus.FAILED
+        if (!force && !terminal) {
+            val last = lastNotifyAtMs[job.id] ?: 0L
+            if (now - last < NOTIFY_THROTTLE_MS) return
+        }
+        lastNotifyAtMs[job.id] = now
+
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val notificationId = jobNotificationId(job.id)
+        nm.notify(
+            notificationId,
+            buildNotification(
+                title = job.title,
+                subtitle = "${job.choice.label} • ${job.statusDetail}",
+                progress = job.progress.toInt().coerceIn(0, 100),
+                indeterminate = job.status == DownloadStatus.QUEUED || job.status == DownloadStatus.MERGING,
+                ongoing = !terminal
+            )
+        )
+        if (terminal) {
+            nm.notify(
+                jobNotificationId(job.id) + 0x2000,
+                buildNotification(
+                    title = job.title,
+                    subtitle = if (job.status == DownloadStatus.COMPLETED) {
+                        "Download finished"
+                    } else {
+                        job.statusDetail
+                    },
+                    progress = 100,
+                    indeterminate = false,
+                    ongoing = false
+                )
+            )
+        }
+    }
 
     private fun ensureChannel() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
@@ -95,7 +134,8 @@ class DownloadForegroundService : Service() {
         title: String,
         subtitle: String,
         progress: Int,
-        indeterminate: Boolean
+        indeterminate: Boolean,
+        ongoing: Boolean
     ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -107,9 +147,10 @@ class DownloadForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_notification_vela)
             .setContentTitle(title)
             .setContentText(subtitle)
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
-            .setProgress(100, progress, indeterminate)
+            .setAutoCancel(!ongoing)
+            .setProgress(if (ongoing) 100 else 0, progress, indeterminate && ongoing)
             .setContentIntent(openIntent)
             .build()
     }
@@ -118,6 +159,9 @@ class DownloadForegroundService : Service() {
         private const val CHANNEL_ID = "vela_downloads"
         private const val NOTIFICATION_ID = 4101
         private const val EXTRA_JOB_ID = "extra_job_id"
+        private const val NOTIFY_THROTTLE_MS = 1_000L
+
+        fun jobNotificationId(jobId: String): Int = 4200 + (jobId.hashCode() and 0x0FFF)
 
         fun startForJob(context: Context, jobId: String) {
             val intent = Intent(context, DownloadForegroundService::class.java)

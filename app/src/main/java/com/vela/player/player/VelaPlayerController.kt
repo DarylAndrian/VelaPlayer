@@ -7,6 +7,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -24,6 +25,8 @@ import java.io.File
 data class PlayerPlaybackState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
+    val playWhenReady: Boolean = false,
+    val playbackState: Int = Player.STATE_IDLE,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val speed: Float = 1.0f,
@@ -57,6 +60,7 @@ class VelaPlayerController(context: Context) {
             /* handleAudioFocus = */ true
         )
         .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_LOCAL)
         .build()
 
     private val _state = MutableStateFlow(PlayerPlaybackState())
@@ -73,13 +77,19 @@ class VelaPlayerController(context: Context) {
             syncSnapshot()
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            syncSnapshot()
+        }
+
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
             syncSnapshot()
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width > 0 && videoSize.height > 0) {
-                val safeRatio = clampForAndroidPip(videoSize.width, videoSize.height)
+                val pixelRatio = videoSize.pixelWidthHeightRatio.takeIf { it > 0f } ?: 1f
+                val displayWidth = (videoSize.width * pixelRatio).toInt().coerceAtLeast(1)
+                val safeRatio = clampForAndroidPip(displayWidth, videoSize.height)
                 _state.value = _state.value.copy(videoAspectRatio = safeRatio)
             }
         }
@@ -93,7 +103,8 @@ class VelaPlayerController(context: Context) {
         pathOrUri: String,
         resumePositionMs: Long = 0L,
         headers: Map<String, String> = emptyMap(),
-        isHls: Boolean = false
+        isHls: Boolean = false,
+        title: String? = null
     ) {
         val uri = if (pathOrUri.startsWith("content://") || pathOrUri.startsWith("file://") || pathOrUri.startsWith("http")) {
             Uri.parse(pathOrUri)
@@ -103,6 +114,11 @@ class VelaPlayerController(context: Context) {
         httpDataSourceFactory.setDefaultRequestProperties(headers)
         val mediaItem = MediaItem.Builder()
             .setUri(uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title?.takeIf { it.isNotBlank() } ?: "VelaPlayer")
+                    .build()
+            )
             .apply {
                 if (isHls || pathOrUri.contains(".m3u8", ignoreCase = true)) {
                     setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -131,7 +147,12 @@ class VelaPlayerController(context: Context) {
     }
 
     fun seekTo(positionMs: Long) {
-        val clamped = positionMs.coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
+        val duration = exoPlayer.duration
+        val clamped = if (duration > 0L) {
+            positionMs.coerceIn(0L, duration)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
         exoPlayer.seekTo(clamped)
         syncSnapshot()
     }
@@ -157,7 +178,7 @@ class VelaPlayerController(context: Context) {
     fun toggleMute() {
         val currentlyMuted = _state.value.isMutedByUser
         if (currentlyMuted) {
-            exoPlayer.volume = userVolumeBeforeMute.coerceAtLeast(0.5f)
+            exoPlayer.volume = userVolumeBeforeMute.coerceIn(0f, 1f)
             _state.value = _state.value.copy(isMutedByUser = false)
         } else {
             userVolumeBeforeMute = exoPlayer.volume
@@ -203,6 +224,8 @@ class VelaPlayerController(context: Context) {
         _state.value = _state.value.copy(
             isPlaying = exoPlayer.isPlaying,
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            playWhenReady = exoPlayer.playWhenReady,
+            playbackState = exoPlayer.playbackState,
             currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
         )

@@ -5,8 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vela.player.VelaPlayerApp
 import com.vela.player.data.downloader.AnalyzedMedia
+import com.vela.player.data.downloader.DownloadFormatChoice
 import com.vela.player.data.downloader.DownloadJob
-import com.vela.player.data.downloader.DownloadOption
 import com.vela.player.data.local.MediaItemEntity
 import com.vela.player.data.local.MediaType
 import com.vela.player.data.local.UserSettings
@@ -16,9 +16,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 enum class GalleryScopeFilter(val label: String) {
@@ -37,7 +41,8 @@ data class DownloaderUiState(
     val urlInput: String = "",
     val isAnalyzing: Boolean = false,
     val analyzedMedia: AnalyzedMedia? = null,
-    val selectedOption: DownloadOption = DownloadOption.VIDEO_720P,
+    val selectedChoice: DownloadFormatChoice? = null,
+    val showFormatPicker: Boolean = false,
     val showInstagramLogin: Boolean = false,
     val snackbarMessage: String? = null
 )
@@ -99,7 +104,7 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
             }
             val matchesSearch = trimmed.isEmpty() ||
                 item.title.lowercase().contains(trimmed) ||
-                item.sourcePlatform.lowercase().contains(trimmed)
+                item.parsedSource.label.lowercase().contains(trimmed)
             matchesScope && matchesType && matchesSearch
         }
     }.stateIn(
@@ -111,6 +116,7 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
     // Downloader UI state
     private val _downloaderState = MutableStateFlow(DownloaderUiState())
     val downloaderState: StateFlow<DownloaderUiState> = _downloaderState.asStateFlow()
+    private var analyzeJob: Job? = null
 
     // Settings status feedback
     private val _isUpdatingEngine = MutableStateFlow(false)
@@ -124,7 +130,10 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
     init {
         // Sync persisted Instagram login badge with actual cookie store on startup
         viewModelScope.launch {
-            prefs.setIgLoggedIn(app.instagramCookieStore.hasValidSession())
+            val loggedIn = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.instagramCookieStore.hasValidSession()
+            }
+            prefs.setIgLoggedIn(loggedIn)
         }
     }
 
@@ -147,27 +156,100 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun deleteMediaItem(item: MediaItemEntity, deleteFileOnDisk: Boolean = false) {
+    fun hideMediaItem(item: MediaItemEntity) {
         viewModelScope.launch {
-            mediaDao.deleteById(item.id)
-            if (deleteFileOnDisk && !item.filePath.startsWith("content://")) {
-                runCatching { File(item.filePath).delete() }
-            }
-            _statusBanner.value = "Removed \"${item.title}\""
+            mediaDao.setHidden(item.id, true)
+            _statusBanner.value = "Removed \"${item.title}\" from library"
         }
     }
 
-    fun scanDeviceVideos() {
+    fun deleteMediaFile(item: MediaItemEntity, onNeedsUserConsent: (android.net.Uri) -> Unit) {
+        viewModelScope.launch {
+            val deleted = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                deleteUnderlyingFile(item)
+            }
+            when (deleted) {
+                FileDeleteResult.DELETED -> {
+                    mediaDao.deleteById(item.id)
+                    _statusBanner.value = "Deleted \"${item.title}\""
+                }
+                FileDeleteResult.MISSING -> {
+                    mediaDao.deleteById(item.id)
+                    _statusBanner.value = "Removed \"${item.title}\""
+                }
+                FileDeleteResult.NEEDS_CONSENT -> {
+                    val uri = item.filePath.takeIf { it.startsWith("content://") }?.let { android.net.Uri.parse(it) }
+                    if (uri != null) onNeedsUserConsent(uri) else {
+                        _statusBanner.value = "Couldn't delete \"${item.title}\""
+                    }
+                }
+                FileDeleteResult.FAILED -> {
+                    _statusBanner.value = "Couldn't delete \"${item.title}\""
+                }
+            }
+        }
+    }
+
+    fun onDeleteRequestGranted(itemId: Long, title: String) {
+        viewModelScope.launch {
+            mediaDao.deleteById(itemId)
+            _statusBanner.value = "Deleted \"$title\""
+        }
+    }
+
+    private enum class FileDeleteResult { DELETED, MISSING, NEEDS_CONSENT, FAILED }
+
+    private fun deleteUnderlyingFile(item: MediaItemEntity): FileDeleteResult {
+        return try {
+            if (item.filePath.startsWith("content://")) {
+                val uri = android.net.Uri.parse(item.filePath)
+                val rows = app.contentResolver.delete(uri, null, null)
+                if (rows > 0) FileDeleteResult.DELETED else FileDeleteResult.MISSING
+            } else {
+                val file = File(item.filePath)
+                when {
+                    !file.exists() -> FileDeleteResult.MISSING
+                    file.delete() -> FileDeleteResult.DELETED
+                    else -> FileDeleteResult.FAILED
+                }
+            }
+        } catch (_: SecurityException) {
+            FileDeleteResult.NEEDS_CONSENT
+        } catch (_: Throwable) {
+            FileDeleteResult.FAILED
+        }
+    }
+
+    fun scanDeviceVideos(announce: Boolean = true) {
         if (_isScanningDevice.value) return
         viewModelScope.launch {
             _isScanningDevice.value = true
-            val added = runCatching { app.localMediaScanner.scanDeviceVideos() }.getOrDefault(0)
-            _isScanningDevice.value = false
-            _statusBanner.value = if (added > 0) {
-                "Imported $added offline video${if (added > 1) "s" else ""} from device"
-            } else {
-                "Library is up to date"
+            try {
+                app.mediaLibrarySync.startObservingIfPermitted()
+                val result = app.mediaLibrarySync.sync()
+                if (announce) {
+                    _statusBanner.value = when {
+                        result.skippedNoPermission -> "Allow media access to sync the library"
+                        result.inserted > 0 || result.removed > 0 ->
+                            "Library synced • ${result.inserted} added • ${result.removed} removed"
+                        else -> "Library is up to date"
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                _statusBanner.value = "Couldn't sync library: ${err.message?.take(80) ?: "unknown error"}"
+            } finally {
+                _isScanningDevice.value = false
             }
+        }
+    }
+
+    fun onMediaPermissionResult(granted: Boolean) {
+        if (granted) {
+            scanDeviceVideos()
+        } else {
+            _statusBanner.value = "Media access is required to keep the library in sync"
         }
     }
 
@@ -175,6 +257,9 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
     fun updateUrlInput(input: String) {
         _downloaderState.value = _downloaderState.value.copy(
             urlInput = input,
+            analyzedMedia = null,
+            selectedChoice = null,
+            showFormatPicker = false,
             snackbarMessage = null
         )
     }
@@ -189,39 +274,71 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
         val raw = _downloaderState.value.urlInput.trim()
         if (raw.isEmpty()) return
 
-        viewModelScope.launch {
+        analyzeJob?.cancel()
+        analyzeJob = viewModelScope.launch {
             _downloaderState.value = _downloaderState.value.copy(
                 isAnalyzing = true,
                 analyzedMedia = null,
+                selectedChoice = null,
+                showFormatPicker = false,
                 snackbarMessage = null
             )
-            val result = app.linkAnalyzer.analyze(raw)
-            val defaultOpt = DownloadOption.fromId(settings.value.defaultQuality)
-            val chosen = when {
-                result.availableOptions.contains(defaultOpt) -> defaultOpt
-                result.availableOptions.isNotEmpty() -> result.availableOptions.first()
-                else -> DownloadOption.VIDEO_720P
+            val ready = withTimeoutOrNull(25_000L) {
+                app.engineReady.first { it }
+                true
+            } ?: false
+            if (!ready) {
+                _downloaderState.value = _downloaderState.value.copy(
+                    isAnalyzing = false,
+                    analyzedMedia = AnalyzedMedia(
+                        url = raw,
+                        platform = app.linkAnalyzer.detectPlatform(raw),
+                        title = "Engine still starting",
+                        errorMessage = app.engineError.value
+                            ?: "The download engine is still starting. Wait a moment and try again."
+                    )
+                )
+                return@launch
             }
+            val result = app.linkAnalyzer.analyze(raw)
             _downloaderState.value = _downloaderState.value.copy(
                 isAnalyzing = false,
                 analyzedMedia = result,
-                selectedOption = chosen,
+                selectedChoice = null,
+                showFormatPicker = result.formatChoices.isNotEmpty() && result.errorMessage == null,
                 showInstagramLogin = false
             )
         }
     }
 
-    fun selectDownloadOption(option: DownloadOption) {
-        _downloaderState.value = _downloaderState.value.copy(selectedOption = option)
+    fun selectDownloadChoice(choice: DownloadFormatChoice) {
+        _downloaderState.value = _downloaderState.value.copy(
+            selectedChoice = choice,
+            showFormatPicker = false
+        )
+    }
+
+    fun openFormatPicker() {
+        if (_downloaderState.value.analyzedMedia?.formatChoices?.isNotEmpty() == true) {
+            _downloaderState.value = _downloaderState.value.copy(showFormatPicker = true)
+        }
+    }
+
+    fun dismissFormatPicker() {
+        _downloaderState.value = _downloaderState.value.copy(showFormatPicker = false)
     }
 
     fun startSelectedDownload() {
         val state = _downloaderState.value
         val analyzed = state.analyzedMedia ?: return
-        if (analyzed.availableOptions.isEmpty()) return
+        val choice = state.selectedChoice ?: run {
+            openFormatPicker()
+            return
+        }
+        if (analyzed.formatChoices.isEmpty()) return
 
-        app.downloadRepository.enqueueDownload(analyzed, state.selectedOption)
-        _statusBanner.value = "Downloading ${analyzed.title} (${state.selectedOption.label})"
+        app.downloadRepository.enqueueDownload(analyzed, choice)
+        _statusBanner.value = "Downloading ${analyzed.title} (${choice.label})"
     }
 
     fun cancelDownload(jobId: String) {
@@ -256,8 +373,8 @@ class VelaMainViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { prefs.setThemeMode(mode) }
     }
 
-    fun setDefaultQuality(option: DownloadOption) {
-        viewModelScope.launch { prefs.setDefaultQuality(option.id) }
+    fun setDefaultQuality(qualityId: String) {
+        viewModelScope.launch { prefs.setDefaultQuality(qualityId) }
     }
 
     fun logoutInstagram() {

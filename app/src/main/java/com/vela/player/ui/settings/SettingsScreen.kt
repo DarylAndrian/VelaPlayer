@@ -16,7 +16,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import com.vela.player.data.downloader.DownloadOption
 import com.vela.player.data.local.UserSettings
 import com.vela.player.ui.components.VelaBadge
 import com.vela.player.ui.components.VelaBadgeTone
@@ -35,7 +34,7 @@ fun SettingsScreen(
     settings: UserSettings,
     isUpdatingEngine: Boolean,
     onSelectTheme: (ThemeMode) -> Unit,
-    onSelectDefaultQuality: (DownloadOption) -> Unit,
+    onSelectDefaultQuality: (String) -> Unit,
     onOpenInstagramLogin: () -> Unit,
     onLogoutInstagram: () -> Unit,
     onUpdateEngine: () -> Unit,
@@ -135,15 +134,17 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(VelaSpacing.s8)
                 ) {
                     listOf(
-                        DownloadOption.VIDEO_360P,
-                        DownloadOption.VIDEO_720P,
-                        DownloadOption.VIDEO_1080P,
-                        DownloadOption.AUDIO_ONLY
-                    ).forEach { opt ->
+                        "2160" to "2160p",
+                        "1440" to "1440p",
+                        "1080" to "1080p",
+                        "720" to "720p",
+                        "480" to "480p",
+                        "AUDIO" to "Audio"
+                    ).forEach { (id, label) ->
                         VelaChip(
-                            label = opt.label,
-                            selected = settings.defaultQuality == opt.id,
-                            onClick = { onSelectDefaultQuality(opt) }
+                            label = label,
+                            selected = settings.defaultQuality == id,
+                            onClick = { onSelectDefaultQuality(id) }
                         )
                     }
                 }

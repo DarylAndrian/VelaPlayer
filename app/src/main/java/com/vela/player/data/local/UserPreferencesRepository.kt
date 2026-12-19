@@ -11,7 +11,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.vela.player.player.PlaybackQueueMode
 import com.vela.player.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.velaDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "vela_player_preferences"
@@ -34,7 +36,11 @@ class UserPreferencesRepository(private val context: Context) {
         val QUEUE_MODE = stringPreferencesKey("queue_mode")
     }
 
-    val settings: Flow<UserSettings> = context.velaDataStore.data.map { prefs ->
+    val settings: Flow<UserSettings> = context.velaDataStore.data
+        .catch { err ->
+            if (err is IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw err
+        }
+        .map { prefs ->
         UserSettings(
             themeMode = ThemeMode.fromStored(prefs[Keys.THEME_MODE]),
             defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: "720",

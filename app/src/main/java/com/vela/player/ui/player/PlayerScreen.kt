@@ -1,5 +1,6 @@
 package com.vela.player.ui.player
 
+import android.app.Activity
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -19,14 +20,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,6 +39,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -46,6 +52,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.Player
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -77,6 +91,8 @@ fun PlayerScreen(
     title: String,
     isAudioOnly: Boolean,
     isStarred: Boolean,
+    showStar: Boolean,
+    isRefreshingStream: Boolean,
     isInPipMode: Boolean,
     isScreenLocked: Boolean,
     queueMode: PlaybackQueueMode,
@@ -103,11 +119,50 @@ fun PlayerScreen(
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragMs by remember { mutableFloatStateOf(0f) }
 
-    // Poll playback position smoothly while visible
-    LaunchedEffect(controller) {
-        while (true) {
-            controller.pollPosition()
-            delay(250L)
+    // Hold the screen on while Screen Lock is active, or while playback is
+    // requested and has not ended. Audio and PiP stay awake too, because a
+    // timeout would otherwise pause the session in onPause.
+    val activePlayback = playbackState.playWhenReady &&
+        playbackState.playbackState != Player.STATE_IDLE &&
+        playbackState.playbackState != Player.STATE_ENDED
+    val keepScreenOn = isScreenLocked || activePlayback || isRefreshingStream
+    val hostView = LocalView.current
+    DisposableEffect(keepScreenOn) {
+        hostView.keepScreenOn = keepScreenOn
+        onDispose { hostView.keepScreenOn = false }
+    }
+
+    val immersive = !isInPipMode && (isScreenLocked || (!showControls && !isAudioOnly))
+    DisposableEffect(immersive, isInPipMode) {
+        val activity = hostView.context as? Activity
+        if (activity != null) {
+            val controllerInsets = WindowCompat.getInsetsController(activity.window, hostView)
+            controllerInsets.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (isInPipMode) {
+                controllerInsets.show(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controllerInsets.hide(WindowInsetsCompat.Type.statusBars())
+                if (immersive) {
+                    controllerInsets.hide(WindowInsetsCompat.Type.navigationBars())
+                } else {
+                    controllerInsets.show(WindowInsetsCompat.Type.navigationBars())
+                }
+            }
+        }
+        onDispose { }
+    }
+
+    val overlayInsets = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+
+    // Poll playback position smoothly while the player is visible
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(controller, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                controller.pollPosition()
+                delay(250L)
+            }
         }
     }
 
@@ -138,6 +193,10 @@ fun PlayerScreen(
     BackHandler(enabled = isScreenLocked) {
         showUnlockPill = true
     }
+    BackHandler(enabled = !isScreenLocked && (showSpeedSheet || showQueueSheet)) {
+        showSpeedSheet = false
+        showQueueSheet = false
+    }
 
     Box(
         modifier = Modifier
@@ -162,6 +221,9 @@ fun PlayerScreen(
                     if (view.player != controller.exoPlayer) {
                         view.player = controller.exoPlayer
                     }
+                },
+                onRelease = { view ->
+                    view.player = null
                 }
             )
         } else {
@@ -244,7 +306,7 @@ fun PlayerScreen(
                     exit = fadeOut(),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .safeDrawingPadding()
+                        .windowInsetsPadding(overlayInsets)
                         .padding(bottom = VelaSpacing.s32)
                 ) {
                     Row(
@@ -338,7 +400,7 @@ fun PlayerScreen(
                                 }
                             )
                         }
-                        .safeDrawingPadding()
+                        .windowInsetsPadding(overlayInsets)
                 ) {
                     // Top Bar: Back, Title, Star, Speed, Lock, PiP
                     Row(
@@ -380,12 +442,14 @@ fun PlayerScreen(
                             )
                         }
 
-                        PlayerOverlayIconButton(
-                            iconRes = VelaIcons.Star,
-                            contentDescription = if (isStarred) "Unstar video" else "Star video",
-                            tint = if (isStarred) VelaPalette.Amber400 else Color.White,
-                            onClick = onToggleStar
-                        )
+                        if (showStar) {
+                            PlayerOverlayIconButton(
+                                iconRes = VelaIcons.Star,
+                                contentDescription = if (isStarred) "Unstar video" else "Star video",
+                                tint = if (isStarred) VelaPalette.Amber400 else Color.White,
+                                onClick = onToggleStar
+                            )
+                        }
                         PlayerOverlayIconButton(
                             iconRes = VelaIcons.RotateScreen,
                             contentDescription = "Rotate screen",
@@ -622,7 +686,7 @@ fun PlayerScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .safeDrawingPadding()
+                        .windowInsetsPadding(overlayInsets)
                         .padding(VelaSpacing.s16)
                         .clip(RoundedCornerShape(VelaRadius.dialog))
                         .background(colors.bgSurface)
@@ -694,7 +758,7 @@ fun PlayerScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .safeDrawingPadding()
+                        .windowInsetsPadding(overlayInsets)
                         .padding(VelaSpacing.s16)
                         .clip(RoundedCornerShape(VelaRadius.dialog))
                         .background(colors.bgSurface)

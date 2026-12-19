@@ -1,6 +1,7 @@
 package com.vela.player.ui.downloader
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -31,6 +32,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.vela.player.data.downloader.InstagramCookieStore
+import com.vela.player.data.downloader.LinkAnalyzer
 import com.vela.player.ui.components.ColorOverride
 import com.vela.player.ui.components.VelaBadge
 import com.vela.player.ui.components.VelaBadgeTone
@@ -72,7 +74,6 @@ fun InstagramLoginDialog(
                 .background(colors.bgCanvas)
                 .border(BorderStroke(1.dp, colors.borderSubtle), shape)
         ) {
-            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -103,7 +104,6 @@ fun InstagramLoginDialog(
 
             HorizontalDivider(thickness = 1.dp, color = colors.borderPanel)
 
-            // Embedded Instagram login WebView
             AndroidView(
                 modifier = Modifier
                     .weight(1f)
@@ -112,7 +112,7 @@ fun InstagramLoginDialog(
                     WebView(ctx).apply {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(this, true)
+                        cm.setAcceptThirdPartyCookies(this, false)
 
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
@@ -122,16 +122,28 @@ fun InstagramLoginDialog(
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?
-                            ): Boolean = false
+                            ): Boolean {
+                                val host = request?.url?.host.orEmpty()
+                                val allowed = LinkAnalyzer.hostMatches(host, "instagram.com") ||
+                                    LinkAnalyzer.hostMatches(host, "facebook.com") ||
+                                    LinkAnalyzer.hostMatches(host, "fbcdn.net") ||
+                                    LinkAnalyzer.hostMatches(host, "cdninstagram.com")
+                                if (allowed) return false
+                                val target = request?.url ?: return true
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                                return true
+                            }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 cm.flush()
-                                val hasSession = cookieStore.hasValidSession()
-                                if (hasSession && !sessionDetected) {
-                                    sessionDetected = true
+                                val header = cookieStore.readWebViewCookieHeader()
+                                if (header.contains("sessionid=") && !sessionDetected) {
                                     scope.launch {
                                         if (cookieStore.syncFromWebView()) {
+                                            sessionDetected = true
                                             onAuthenticated()
                                         }
                                     }
@@ -141,12 +153,15 @@ fun InstagramLoginDialog(
 
                         loadUrl("https://www.instagram.com/accounts/login/")
                     }
+                },
+                onRelease = { webView ->
+                    webView.stopLoading()
+                    webView.destroy()
                 }
             )
 
             HorizontalDivider(thickness = 1.dp, color = colors.borderPanel)
 
-            // Footer with manual confirmation button in case IG finishes login without redirecting
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

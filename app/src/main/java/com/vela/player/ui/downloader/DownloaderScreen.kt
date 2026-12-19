@@ -16,14 +16,18 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,8 +39,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.vela.player.data.downloader.AnalyzedMedia
+import com.vela.player.data.downloader.DownloadFormatChoice
+import com.vela.player.data.downloader.DownloadFormatKind
 import com.vela.player.data.downloader.DownloadJob
-import com.vela.player.data.downloader.DownloadOption
 import com.vela.player.data.downloader.DownloadPlatform
 import com.vela.player.data.downloader.DownloadStatus
 import com.vela.player.ui.DownloaderUiState
@@ -58,7 +63,7 @@ import com.vela.player.ui.theme.VelaSpacing
 import com.vela.player.ui.theme.VelaTheme
 import com.vela.player.util.FormatUtils
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun DownloaderScreen(
     state: DownloaderUiState,
@@ -68,7 +73,9 @@ fun DownloaderScreen(
     igLoggedIn: Boolean,
     onUrlChange: (String) -> Unit,
     onAnalyze: () -> Unit,
-    onSelectOption: (DownloadOption) -> Unit,
+    onSelectChoice: (DownloadFormatChoice) -> Unit,
+    onOpenFormatPicker: () -> Unit,
+    onDismissFormatPicker: () -> Unit,
     onStartDownload: () -> Unit,
     onStreamNow: (AnalyzedMedia) -> Unit,
     onOpenInstagramLogin: () -> Unit,
@@ -84,6 +91,7 @@ fun DownloaderScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
             .background(colors.bgCanvas),
         contentPadding = PaddingValues(
             start = VelaSpacing.s16,
@@ -218,8 +226,8 @@ fun DownloaderScreen(
             item {
                 AnalyzedMediaCard(
                     media = analyzed,
-                    selectedOption = state.selectedOption,
-                    onSelectOption = onSelectOption,
+                    selectedChoice = state.selectedChoice,
+                    onOpenFormatPicker = onOpenFormatPicker,
                     onStartDownload = onStartDownload,
                     onStreamNow = { onStreamNow(analyzed) },
                     onOpenInstagramLogin = onOpenInstagramLogin
@@ -270,7 +278,7 @@ fun DownloaderScreen(
                     )
                     Spacer(modifier = Modifier.height(VelaSpacing.s8))
                     Text(
-                        text = "Tap Share in the YouTube, Instagram or Dailymotion app and choose VelaPlayer to inspect resolutions (360p, 720p, 1080p, Audio Only, or IG Photos) in one tap.",
+                        text = "Tap Share in the YouTube, Instagram or Dailymotion app and choose VelaPlayer. The app inspects the link and lists the real video and audio formats available.",
                         style = typography.bodySmall,
                         color = colors.textSecondary
                     )
@@ -278,14 +286,118 @@ fun DownloaderScreen(
             }
         }
     }
+
+    val analyzed = state.analyzedMedia
+    if (state.showFormatPicker && analyzed != null && analyzed.formatChoices.isNotEmpty()) {
+        FormatPickerSheet(
+            choices = analyzed.formatChoices,
+            selected = state.selectedChoice,
+            onSelect = onSelectChoice,
+            onDismiss = onDismissFormatPicker
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FormatPickerSheet(
+    choices: List<DownloadFormatChoice>,
+    selected: DownloadFormatChoice?,
+    onSelect: (DownloadFormatChoice) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = VelaTheme.colors
+    val typography = VelaTheme.typography
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val video = choices.filter { it.kind == DownloadFormatKind.VIDEO }
+    val audio = choices.filter { it.kind == DownloadFormatKind.AUDIO_ONLY }
+    val images = choices.filter { it.kind == DownloadFormatKind.IMAGE }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.bgSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = VelaSpacing.s16)
+                .padding(bottom = VelaSpacing.s32),
+            verticalArrangement = Arrangement.spacedBy(VelaSpacing.s12)
+        ) {
+            Text(
+                text = "Choose a format",
+                style = typography.section,
+                color = colors.textPrimary
+            )
+            Text(
+                text = "These are the streams this link actually offers.",
+                style = typography.bodySmall,
+                color = colors.textSecondary
+            )
+            if (video.isNotEmpty()) {
+                Text(text = "Video", style = typography.label, color = colors.textSecondary)
+                video.forEach { choice ->
+                    FormatChoiceRow(choice, selected?.id == choice.id) { onSelect(choice) }
+                }
+            }
+            if (audio.isNotEmpty()) {
+                Text(text = "Audio only", style = typography.label, color = colors.textSecondary)
+                audio.forEach { choice ->
+                    FormatChoiceRow(choice, selected?.id == choice.id) { onSelect(choice) }
+                }
+            }
+            if (images.isNotEmpty()) {
+                Text(text = "Images", style = typography.label, color = colors.textSecondary)
+                images.forEach { choice ->
+                    FormatChoiceRow(choice, selected?.id == choice.id) { onSelect(choice) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FormatChoiceRow(
+    choice: DownloadFormatChoice,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = VelaTheme.colors
+    val typography = VelaTheme.typography
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(VelaRadius.control))
+            .background(if (selected) colors.brandPrimary.copy(alpha = 0.14f) else colors.bgCanvas)
+            .clickable(onClick = onClick)
+            .padding(horizontal = VelaSpacing.s12, vertical = VelaSpacing.s12),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = choice.label, style = typography.cardTitle, color = colors.textPrimary)
+            Text(text = choice.subtitle, style = typography.caption, color = colors.textSecondary)
+        }
+        VelaIcon(
+            iconRes = when (choice.kind) {
+                DownloadFormatKind.AUDIO_ONLY -> VelaIcons.Music
+                DownloadFormatKind.IMAGE -> VelaIcons.Image
+                DownloadFormatKind.VIDEO -> VelaIcons.Film
+            },
+            contentDescription = null,
+            size = VelaSize.iconSm,
+            tint = colors.brandPrimary
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnalyzedMediaCard(
     media: AnalyzedMedia,
-    selectedOption: DownloadOption,
-    onSelectOption: (DownloadOption) -> Unit,
+    selectedChoice: DownloadFormatChoice?,
+    onOpenFormatPicker: () -> Unit,
     onStartDownload: () -> Unit,
     onStreamNow: () -> Unit,
     onOpenInstagramLogin: () -> Unit
@@ -430,25 +542,12 @@ private fun AnalyzedMediaCard(
             color = colors.textSecondary
         )
         Spacer(modifier = Modifier.height(VelaSpacing.s8))
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(VelaSpacing.s8),
-            verticalArrangement = Arrangement.spacedBy(VelaSpacing.s8)
-        ) {
-            media.availableOptions.forEach { option ->
-                val icon = when {
-                    option.isAudioOnly -> VelaIcons.Music
-                    option.isImage -> VelaIcons.Image
-                    else -> VelaIcons.Film
-                }
-                VelaChip(
-                    label = option.label,
-                    selected = selectedOption == option,
-                    iconRes = icon,
-                    onClick = { onSelectOption(option) }
-                )
-            }
-        }
+        VelaSecondaryButton(
+            text = selectedChoice?.let { "${it.label} · ${it.subtitle}" } ?: "See available formats",
+            iconRes = VelaIcons.Film,
+            onClick = onOpenFormatPicker,
+            modifier = Modifier.fillMaxWidth()
+        )
 
         Spacer(modifier = Modifier.height(VelaSpacing.s16))
 
@@ -463,7 +562,7 @@ private fun AnalyzedMediaCard(
         }
 
         VelaPrimaryButton(
-            text = "Save ${selectedOption.label}",
+            text = selectedChoice?.let { "Save ${it.label}" } ?: "Choose a format",
             iconRes = VelaIcons.Download,
             onClick = onStartDownload,
             modifier = Modifier.fillMaxWidth()
@@ -502,7 +601,7 @@ private fun DownloadJobRow(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     VelaBadge(label = job.status.label, tone = tone)
-                    VelaBadge(label = job.option.label, tone = VelaBadgeTone.NEUTRAL)
+                    VelaBadge(label = job.choice.label, tone = VelaBadgeTone.NEUTRAL)
                 }
                 Text(
                     text = job.title,
@@ -520,7 +619,10 @@ private fun DownloadJobRow(
                 )
             }
 
-            if (job.status == DownloadStatus.DOWNLOADING || job.status == DownloadStatus.QUEUED) {
+            if (job.status == DownloadStatus.DOWNLOADING ||
+                job.status == DownloadStatus.QUEUED ||
+                job.status == DownloadStatus.MERGING
+            ) {
                 VelaIconButton(
                     iconRes = VelaIcons.X,
                     contentDescription = "Cancel download",

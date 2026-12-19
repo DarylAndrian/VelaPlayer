@@ -10,7 +10,7 @@ import com.vela.player.data.downloader.DownloadRepository
 import com.vela.player.data.downloader.InstagramCookieStore
 import com.vela.player.data.downloader.InstagramMediaExtractor
 import com.vela.player.data.downloader.LinkAnalyzer
-import com.vela.player.data.local.LocalMediaScanner
+import com.vela.player.data.local.MediaLibrarySync
 import com.vela.player.data.local.UserPreferencesRepository
 import com.vela.player.data.local.VelaDatabase
 import com.yausername.ffmpeg.FFmpeg
@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 
 class VelaPlayerApp : Application(), SingletonImageLoader.Factory {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var database: VelaDatabase
         private set
@@ -39,7 +39,7 @@ class VelaPlayerApp : Application(), SingletonImageLoader.Factory {
         private set
     lateinit var downloadRepository: DownloadRepository
         private set
-    lateinit var localMediaScanner: LocalMediaScanner
+    lateinit var mediaLibrarySync: MediaLibrarySync
         private set
 
     private val _engineReady = MutableStateFlow(false)
@@ -55,13 +55,14 @@ class VelaPlayerApp : Application(), SingletonImageLoader.Factory {
         instagramCookieStore = InstagramCookieStore(this)
         instagramMediaExtractor = InstagramMediaExtractor(instagramCookieStore)
         linkAnalyzer = LinkAnalyzer(instagramCookieStore, instagramMediaExtractor)
+        mediaLibrarySync = MediaLibrarySync(this, database.mediaDao(), appScope)
         downloadRepository = DownloadRepository(
             context = this,
             mediaDao = database.mediaDao(),
             cookieStore = instagramCookieStore,
             instagramExtractor = instagramMediaExtractor
         )
-        localMediaScanner = LocalMediaScanner(this, database.mediaDao())
+        mediaLibrarySync.startObservingIfPermitted()
 
         // Initialize bundled yt-dlp + ffmpeg binaries off the main thread for instant launch
         appScope.launch {

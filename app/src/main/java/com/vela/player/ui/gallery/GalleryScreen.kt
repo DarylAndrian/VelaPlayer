@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -68,6 +71,7 @@ fun GalleryScreen(
     typeFilter: GalleryTypeFilter,
     searchQuery: String,
     isScanning: Boolean,
+    hasMediaAccess: Boolean,
     onScopeChange: (GalleryScopeFilter) -> Unit,
     onTypeChange: (GalleryTypeFilter) -> Unit,
     onSearchChange: (String) -> Unit,
@@ -75,16 +79,19 @@ fun GalleryScreen(
     onPlayMedia: (MediaItemEntity) -> Unit,
     onToggleStar: (MediaItemEntity) -> Unit,
     onDeleteMedia: (MediaItemEntity) -> Unit,
+    onDeleteFile: (MediaItemEntity) -> Unit,
     onGoToDownloader: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = VelaTheme.colors
     val typography = VelaTheme.typography
     var previewImageItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var pendingDeleteItem by remember { mutableStateOf<MediaItemEntity?>(null) }
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
             .background(colors.bgCanvas),
         contentPadding = PaddingValues(
             start = VelaSpacing.s16,
@@ -114,7 +121,11 @@ fun GalleryScreen(
                     )
                 }
                 VelaSecondaryButton(
-                    text = if (isScanning) "Scanning..." else "Scan Device",
+                    text = when {
+                        isScanning -> "Syncing..."
+                        !hasMediaAccess -> "Allow access"
+                        else -> "Sync now"
+                    },
                     iconRes = VelaIcons.FolderOpen,
                     enabled = !isScanning,
                     onClick = onScanDevice
@@ -186,29 +197,41 @@ fun GalleryScreen(
         // Empty State
         if (items.isEmpty()) {
             item {
+                val filteredEmpty = totalCount > 0
                 VelaProductCard {
                     Text(
-                        text = if (scopeFilter == GalleryScopeFilter.STARRED) {
-                            "No starred media yet"
-                        } else {
-                            "Your offline gallery is empty"
+                        text = when {
+                            filteredEmpty -> "No results"
+                            scopeFilter == GalleryScopeFilter.STARRED -> "No starred media yet"
+                            else -> "Your offline gallery is empty"
                         },
                         style = typography.section,
                         color = colors.textPrimary
                     )
                     Spacer(modifier = Modifier.height(VelaSpacing.s8))
                     Text(
-                        text = if (scopeFilter == GalleryScopeFilter.STARRED) {
-                            "Tap the star icon on any video, audio track, or photo to keep your favorites right here."
-                        } else {
-                            "Download videos from YouTube & Instagram or scan offline videos already stored on your phone."
+                        text = when {
+                            filteredEmpty -> "Nothing matches the current search or filters."
+                            scopeFilter == GalleryScopeFilter.STARRED ->
+                                "Tap the star icon on any video, audio track, or photo to keep your favorites right here."
+                            else ->
+                                "Download videos from YouTube and Instagram, or sync videos already stored on your phone."
                         },
                         style = typography.bodySmall,
                         color = colors.textSecondary
                     )
                     Spacer(modifier = Modifier.height(VelaSpacing.s16))
                     Row(horizontalArrangement = Arrangement.spacedBy(VelaSpacing.s12)) {
-                        if (scopeFilter == GalleryScopeFilter.STARRED) {
+                        if (filteredEmpty) {
+                            VelaSecondaryButton(
+                                text = "Clear filters",
+                                onClick = {
+                                    onSearchChange("")
+                                    onTypeChange(GalleryTypeFilter.ALL)
+                                    onScopeChange(GalleryScopeFilter.ALL)
+                                }
+                            )
+                        } else if (scopeFilter == GalleryScopeFilter.STARRED) {
                             VelaSecondaryButton(
                                 text = "Show All Media",
                                 onClick = { onScopeChange(GalleryScopeFilter.ALL) }
@@ -220,7 +243,7 @@ fun GalleryScreen(
                                 onClick = onGoToDownloader
                             )
                             VelaSecondaryButton(
-                                text = "Scan Phone",
+                                text = if (hasMediaAccess) "Sync now" else "Allow access",
                                 iconRes = VelaIcons.FolderOpen,
                                 onClick = onScanDevice
                             )
@@ -240,7 +263,44 @@ fun GalleryScreen(
                         }
                     },
                     onToggleStar = { onToggleStar(item) },
-                    onDelete = { onDeleteMedia(item) }
+                    onDelete = { pendingDeleteItem = item }
+                )
+            }
+        }
+    }
+
+    pendingDeleteItem?.let { item ->
+        Dialog(onDismissRequest = { pendingDeleteItem = null }) {
+            VelaProductCard {
+                Text(
+                    text = "Remove \"${item.title}\"?",
+                    style = typography.section,
+                    color = colors.textPrimary
+                )
+                Spacer(modifier = Modifier.height(VelaSpacing.s8))
+                Text(
+                    text = "Remove from library keeps the file on the phone. Delete file removes it from storage.",
+                    style = typography.bodySmall,
+                    color = colors.textSecondary
+                )
+                Spacer(modifier = Modifier.height(VelaSpacing.s16))
+                VelaPrimaryButton(
+                    text = "Remove from library",
+                    onClick = {
+                        onDeleteMedia(item)
+                        pendingDeleteItem = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(VelaSpacing.s8))
+                VelaSecondaryButton(
+                    text = "Delete file",
+                    iconRes = VelaIcons.Trash,
+                    onClick = {
+                        onDeleteFile(item)
+                        pendingDeleteItem = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -277,7 +337,10 @@ private fun GalleryScopeTab(
             .height(VelaSize.minTouchTarget)
             .clip(shape)
             .background(bg)
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .semantics {
+                this.selected = selected
+            },
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {

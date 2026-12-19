@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+Library sync, real download formats, and player lock / Home behavior.
+
+- The library stays in sync with MediaStore, so a download and a device scan no longer create two copies of the same file
+- Deleted or moved device files drop out of the gallery, and Remove from library no longer comes back on the next sync
+- Paste or share a link to see the video and audio formats that link actually offers, then pick one; the saved file is labeled with its real resolution
+- Sharing a link into a closed app waits for the download engine, and rotating the phone no longer re-analyzes the same link
+- Home while a video is playing opens picture-in-picture, and locking the phone keeps playback going with the screen off
+- The system navigation bar stays visible while player controls are showing
+- The screen stays on while playback is requested or Screen Lock is on
+- Instagram cookies stay on Instagram hosts, and the cookie file and library database are left out of backups
+- Dismissing a download while it is processing no longer crashes the app
+
 ## 0.2.1 — 2026-11-26
 
 Fixes Dailymotion streaming.

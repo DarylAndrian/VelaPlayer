@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="cookies/" />
+    <exclude domain="database" path="velaplayer.db" />
+    <exclude domain="database" path="velaplayer.db-shm" />
+    <exclude domain="database" path="velaplayer.db-wal" />
+</full-backup-content>

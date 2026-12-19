@@ -3,8 +3,11 @@ package com.vela.player
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,12 +23,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
@@ -61,6 +69,23 @@ import com.vela.player.ui.theme.VelaSize
 import com.vela.player.ui.theme.VelaSpacing
 import com.vela.player.ui.theme.VelaTheme
 
+private fun mediaPermissionsToRequest(): Array<String> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO
+        )
+    } else {
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+}
+
 private enum class VelaTab(val label: String, val iconRes: Int) {
     GALLERY("Gallery", VelaIcons.Film),
     DOWNLOADER("Download", VelaIcons.Download),
@@ -71,11 +96,25 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: VelaMainViewModel by viewModels()
     private var incomingShareTabTrigger by mutableStateOf(0)
+    private var pendingDeleteItemId: Long = -1L
+    private var pendingDeleteTitle: String = ""
+
+    private val deleteConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && pendingDeleteItemId > 0L) {
+            viewModel.onDeleteRequestGranted(pendingDeleteItemId, pendingDeleteTitle)
+        }
+        pendingDeleteItemId = -1L
+        pendingDeleteTitle = ""
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        consumeShareIntent(intent)
+        if (savedInstanceState == null) {
+            consumeShareIntent(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsState()
@@ -94,6 +133,36 @@ class MainActivity : ComponentActivity() {
         consumeShareIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        val app = application as VelaPlayerApp
+        if (app.mediaLibrarySync.hasAnyMediaAccess()) {
+            app.mediaLibrarySync.startObservingIfPermitted()
+            viewModel.scanDeviceVideos(announce = false)
+        }
+    }
+
+    fun requestDeleteConsent(itemId: Long, title: String, uri: Uri) {
+        pendingDeleteItemId = itemId
+        pendingDeleteTitle = title
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+            deleteConsentLauncher.launch(
+                androidx.activity.result.IntentSenderRequest.Builder(request.intentSender).build()
+            )
+        } else {
+            viewModel.onMediaPermissionResult(false)
+        }
+    }
+
+    fun openAppSettings() {
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+        )
+    }
+
     private fun consumeShareIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val viewed = intent.dataString
@@ -104,7 +173,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
             if (!sharedText.isNullOrBlank()) {
                 viewModel.handleSharedLink(sharedText)
                 incomingShareTabTrigger++
@@ -170,26 +239,31 @@ private fun VelaPlayerRoot(
         }
     }
 
-    // Runtime permission launcher for scanning local device videos
+    val activity = context as MainActivity
     val mediaScanPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            viewModel.scanDeviceVideos()
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results.values.any { it }
+        viewModel.onMediaPermissionResult(granted)
+        if (!granted) {
+            val permanentlyDenied = results.keys.none { permission ->
+                activity.shouldShowRequestPermissionRationale(permission)
+            }
+            if (permanentlyDenied) {
+                activity.openAppSettings()
+            }
         }
     }
 
     val requestScanWithPermission: () -> Unit = {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_VIDEO
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+        val permissions = mediaPermissionsToRequest()
+        val granted = permissions.any { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
         }
-        val granted = ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
         if (granted) {
             viewModel.scanDeviceVideos()
         } else {
-            mediaScanPermissionLauncher.launch(perm)
+            mediaScanPermissionLauncher.launch(permissions)
         }
     }
 
@@ -198,17 +272,13 @@ private fun VelaPlayerRoot(
             .fillMaxSize()
             .background(colors.bgCanvas),
         containerColor = colors.bgCanvas,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             VelaTopBrandBar(
                 themeMode = settings.themeMode,
                 onCycleTheme = {
-                    val next = when (settings.themeMode) {
-                        ThemeMode.DARK -> ThemeMode.LIGHT
-                        ThemeMode.LIGHT -> ThemeMode.DARK
-                        ThemeMode.SYSTEM -> ThemeMode.LIGHT
-                    }
+                    val next = if (colors.isDark) ThemeMode.LIGHT else ThemeMode.DARK
                     viewModel.setThemeMode(next)
                 }
             )
@@ -238,6 +308,9 @@ private fun VelaPlayerRoot(
                     onTypeChange = viewModel::setGalleryType,
                     onSearchChange = viewModel::setGallerySearch,
                     onScanDevice = requestScanWithPermission,
+                    hasMediaAccess = mediaPermissionsToRequest().any { perm ->
+                        ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+                    },
                     onPlayMedia = { mediaItem ->
                         val queueIds = galleryItems
                             .filter { it.parsedMediaType != com.vela.player.data.local.MediaType.IMAGE }
@@ -246,7 +319,12 @@ private fun VelaPlayerRoot(
                         context.startActivity(PlayerActivity.createIntent(context, mediaItem, queueIds))
                     },
                     onToggleStar = viewModel::toggleStar,
-                    onDeleteMedia = { item -> viewModel.deleteMediaItem(item, deleteFileOnDisk = false) },
+                    onDeleteMedia = { item -> viewModel.hideMediaItem(item) },
+                    onDeleteFile = { item ->
+                        viewModel.deleteMediaFile(item) { uri ->
+                            activity.requestDeleteConsent(item.id, item.title, uri)
+                        }
+                    },
                     onGoToDownloader = { activeTab = VelaTab.DOWNLOADER }
                 )
 
@@ -258,7 +336,9 @@ private fun VelaPlayerRoot(
                     igLoggedIn = settings.igLoggedIn,
                     onUrlChange = viewModel::updateUrlInput,
                     onAnalyze = viewModel::analyzeCurrentLink,
-                    onSelectOption = viewModel::selectDownloadOption,
+                    onSelectChoice = viewModel::selectDownloadChoice,
+                    onOpenFormatPicker = viewModel::openFormatPicker,
+                    onDismissFormatPicker = viewModel::dismissFormatPicker,
                     onStartDownload = viewModel::startSelectedDownload,
                     onStreamNow = { media -> context.startActivity(PlayerActivity.createStreamIntent(context, media)) },
                     onOpenInstagramLogin = viewModel::openInstagramLogin,
@@ -302,7 +382,7 @@ private fun VelaTopBrandBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.bgSidebar)
-            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
     ) {
         Row(
             modifier = Modifier
@@ -405,7 +485,7 @@ private fun VelaBottomNavBar(
                 ) {
                     VelaIcon(
                         iconRes = tab.iconRes,
-                        contentDescription = tab.label,
+                        contentDescription = null,
                         size = VelaSize.iconMd,
                         tint = fg
                     )

@@ -31,6 +31,7 @@ enum class MediaSource(val label: String) {
     tableName = "media_items",
     indices = [
         Index(value = ["filePath"], unique = true),
+        Index(value = ["mediaStoreId"], unique = true),
         Index(value = ["isStarred"]),
         Index(value = ["createdAtEpochMs"])
     ]
@@ -49,8 +50,30 @@ data class MediaItemEntity(
     val fileSizeBytes: Long = 0L,
     val isStarred: Boolean = false,
     val lastPositionMs: Long = 0L,
-    val createdAtEpochMs: Long = System.currentTimeMillis()
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val mediaStoreId: Long? = null,
+    val dateModifiedSec: Long = 0L,
+    val relativePath: String? = null,
+    val displayName: String? = null,
+    val isHidden: Boolean = false
 ) {
     val parsedMediaType: MediaType get() = MediaType.fromString(mediaType)
     val parsedSource: MediaSource get() = MediaSource.fromString(sourcePlatform)
 }
+
+data class MediaSyncRow(
+    val id: Long,
+    val mediaStoreId: Long?,
+    val dateModifiedSec: Long,
+    val fileSizeBytes: Long,
+    val filePath: String,
+    val isHidden: Boolean,
+    val sourcePlatform: String,
+    val isStarred: Boolean,
+    val lastPositionMs: Long,
+    val createdAtEpochMs: Long,
+    val title: String,
+    val sourceUrl: String?,
+    val resolutionLabel: String?,
+    val mediaType: String
+)

@@ -12,20 +12,19 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.vela.player.R
 import com.vela.player.VelaPlayerApp
@@ -38,11 +37,16 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.session.MediaSession
+import com.vela.player.player.PlaybackForegroundService
 import com.vela.player.player.PlaybackQueueMode
+import com.vela.player.player.QueueNavigator
 import com.vela.player.player.VelaPlayerController
 import com.vela.player.ui.theme.VelaTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -60,10 +64,14 @@ class PlayerActivity : ComponentActivity() {
     private val queueMode = MutableStateFlow(PlaybackQueueMode.IN_ORDER)
     private var isInPip by mutableStateOf(false)
     private var isScreenLocked by mutableStateOf(false)
-    private var rotationStep by mutableIntStateOf(0)
+    private var isRefreshingStream by mutableStateOf(false)
+    private var landscapeLocked by mutableStateOf(false)
+    private var shuffleNextId by mutableStateOf<Long?>(null)
     private var handlingQueueAdvance = false
     private var lastQueueAdvanceAt = 0L
     private val playedHistory = ArrayDeque<Long>()
+    private var mediaSession: MediaSession? = null
+    private var continueAfterScreenLock = false
 
     private val playbackEndListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -108,13 +116,17 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        hideSystemBars()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(0x80000000.toInt())
+        )
 
         controller = VelaPlayerController(this)
         controller.exoPlayer.addListener(playbackEndListener)
         controller.exoPlayer.addListener(streamErrorListener)
-        rotationStep = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 1 else 0
+        mediaSession = MediaSession.Builder(this, controller.exoPlayer).build()
+        activePlayer = this
+        landscapeLocked = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         registerPipReceiver()
         handleIntent(intent)
         lifecycleScope.launch {
@@ -122,9 +134,19 @@ class PlayerActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            controller.state.collect {
-                updatePipParams()
-            }
+            controller.state
+                .map { Triple(it.isPlaying, it.playWhenReady, it.videoAspectRatio) }
+                .distinctUntilChanged()
+                .collect {
+                    updatePipParams()
+                    if (continueAfterScreenLock) {
+                        PlaybackForegroundService.start(
+                            this@PlayerActivity,
+                            currentMedia.value?.title ?: "VelaPlayer",
+                            controller.exoPlayer.playWhenReady
+                        )
+                    }
+                }
         }
 
         setContent {
@@ -142,6 +164,8 @@ class PlayerActivity : ComponentActivity() {
                     title = media?.title ?: "Offline Media",
                     isAudioOnly = media?.parsedMediaType == MediaType.AUDIO,
                     isStarred = media?.isStarred == true,
+                    showStar = (media?.id ?: -1L) > 0L,
+                    isRefreshingStream = isRefreshingStream,
                     isInPipMode = isInPip,
                     isScreenLocked = isScreenLocked,
                     queueMode = mode,
@@ -184,44 +208,97 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // On Android < 12, auto-enter floating PiP when user presses Home (unless screen is locked)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !isScreenLocked && controller.exoPlayer.isPlaying) {
+        // Home / gesture leave: enter PiP while playback is requested, like YouTube.
+        if (shouldEnterPipOnLeave()) {
             enterPipNow()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        continueAfterScreenLock = false
+        PlaybackForegroundService.stop(this)
+        updatePipParams()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPip = isInPictureInPictureMode
-        if (!isInPictureInPictureMode) {
-            hideSystemBars()
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+            controller.exoPlayer.pause()
+            finish()
         }
     }
 
     override fun onPause() {
         super.onPause()
         persistResumePosition()
-        // Keep playing seamlessly while in PiP; pause only when truly backgrounded without PiP
-        if (!isInPictureInPictureMode && !isChangingConfigurations) {
-            controller.exoPlayer.pause()
-        }
+        // Do not pause here. Home needs a moment to enter PiP, and the lock
+        // button turns the screen off without meaning "stop playback".
+        updatePipParams()
     }
 
     override fun onStop() {
         super.onStop()
         persistResumePosition()
-        if (!isInPictureInPictureMode) {
-            controller.exoPlayer.pause()
-        }
+        if (isInPictureInPictureMode || isChangingConfigurations) return
+        // Screen-off can land just after onStop. Recheck shortly so a lock
+        // does not look like the user leaving the player.
+        window.decorView.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@postDelayed
+            if (isInPictureInPictureMode) return@postDelayed
+            if (shouldContinueAfterScreenLock()) {
+                continueAfterScreenLock = true
+                PlaybackForegroundService.start(
+                    this,
+                    currentMedia.value?.title ?: "VelaPlayer",
+                    controller.exoPlayer.playWhenReady
+                )
+            } else {
+                controller.exoPlayer.pause()
+                PlaybackForegroundService.stop(this)
+            }
+        }, SCREEN_LOCK_RECHECK_MS)
     }
 
     override fun onDestroy() {
         persistResumePosition()
+        continueAfterScreenLock = false
+        PlaybackForegroundService.stop(this)
+        if (activePlayer === this) activePlayer = null
+        mediaSession?.release()
+        mediaSession = null
         controller.exoPlayer.removeListener(playbackEndListener)
         controller.exoPlayer.removeListener(streamErrorListener)
         runCatching { unregisterReceiver(pipActionReceiver) }
         controller.release()
         super.onDestroy()
+    }
+
+    private fun shouldEnterPipOnLeave(): Boolean {
+        return !isScreenLocked &&
+            !isInPictureInPictureMode &&
+            controller.exoPlayer.playWhenReady &&
+            controller.exoPlayer.playbackState != Player.STATE_ENDED
+    }
+
+    private fun shouldContinueAfterScreenLock(): Boolean {
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive != false
+        return !interactive &&
+            controller.exoPlayer.playWhenReady &&
+            controller.exoPlayer.playbackState != Player.STATE_ENDED
+    }
+
+    internal fun handlePlaybackAction(action: String) {
+        when (action) {
+            ACTION_TOGGLE -> controller.togglePlayPause()
+            ACTION_STOP -> {
+                controller.exoPlayer.pause()
+                continueAfterScreenLock = false
+                PlaybackForegroundService.stop(this)
+            }
+        }
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -244,7 +321,7 @@ class PlayerActivity : ComponentActivity() {
                 sourcePlatform = MediaSource.DAILYMOTION.name,
                 sourceUrl = streamSourceUrl
             )
-            controller.loadMedia(streamUrl, 0L, headers, isHls = true)
+            controller.loadMedia(streamUrl, 0L, headers, isHls = true, title = directTitle)
             return
         }
 
@@ -257,19 +334,20 @@ class PlayerActivity : ComponentActivity() {
             }
             if (loaded != null) {
                 currentMedia.value = loaded
+                rememberShuffleNext(loaded, queue.value)
                 val resumeMs = if (loaded.durationMs > 0L && loaded.lastPositionMs < loaded.durationMs - 3_000L) {
                     loaded.lastPositionMs
                 } else {
                     0L
                 }
-                controller.loadMedia(loaded.filePath, resumeMs)
+                controller.loadMedia(loaded.filePath, resumeMs, title = loaded.title)
             } else if (!directPath.isNullOrBlank()) {
                 currentMedia.value = MediaItemEntity(
                     id = -1L,
                     title = directTitle ?: "Offline Video",
                     filePath = directPath
                 )
-                controller.loadMedia(directPath, 0L)
+                controller.loadMedia(directPath, 0L, title = directTitle)
             } else {
                 finish()
             }
@@ -290,17 +368,28 @@ class PlayerActivity : ComponentActivity() {
     /** Signed stream URLs expire after a few hours; fetch a fresh one and resume where we were. */
     private fun refreshStream(sourceUrl: String) {
         val resumeMs = controller.exoPlayer.currentPosition.coerceAtLeast(0L)
+        isRefreshingStream = true
         lifecycleScope.launch {
-            val fresh = app.linkAnalyzer.analyze(sourceUrl)
-            val url = fresh.streamUrl ?: run {
-                Toast.makeText(
-                    this@PlayerActivity,
-                    fresh.errorMessage ?: "Couldn't refresh the stream. Go back and try Watch now again.",
-                    Toast.LENGTH_LONG
-                ).show()
-                return@launch
+            try {
+                val fresh = app.linkAnalyzer.analyze(sourceUrl)
+                val url = fresh.streamUrl ?: run {
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        fresh.errorMessage ?: "Couldn't refresh the stream. Go back and try Watch now again.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                controller.loadMedia(
+                url,
+                resumeMs,
+                fresh.streamHeaders,
+                isHls = true,
+                title = currentMedia.value?.title
+            )
+            } finally {
+                isRefreshingStream = false
             }
-            controller.loadMedia(url, resumeMs, fresh.streamHeaders, isHls = true)
         }
     }
 
@@ -327,13 +416,21 @@ class PlayerActivity : ComponentActivity() {
         items: List<MediaItemEntity>,
         mode: PlaybackQueueMode
     ): MediaItemEntity? {
-        if (current == null || items.isEmpty() || mode == PlaybackQueueMode.REPEAT_ONE) return null
-        if (items.size == 1) return items.first()
-        val index = items.indexOfFirst { it.id == current.id }
-        return when (mode) {
-            PlaybackQueueMode.SHUFFLE -> items.filter { it.id != current.id }.randomOrNull()
-            PlaybackQueueMode.IN_ORDER -> items[(if (index < 0) 0 else index + 1) % items.size]
-            PlaybackQueueMode.REPEAT_ONE -> null
+        if (current == null) return null
+        val nextId = QueueNavigator.nextId(
+            currentId = current.id,
+            ids = items.map { it.id },
+            mode = mode,
+            shuffleNextId = shuffleNextId
+        ) ?: return null
+        return items.firstOrNull { it.id == nextId }
+    }
+
+    private fun rememberShuffleNext(current: MediaItemEntity?, items: List<MediaItemEntity>) {
+        shuffleNextId = if (current == null) {
+            null
+        } else {
+            QueueNavigator.pickShuffleNext(current.id, items.map { it.id })
         }
     }
 
@@ -344,7 +441,7 @@ class PlayerActivity : ComponentActivity() {
         lastQueueAdvanceAt = now
         val current = currentMedia.value ?: return
         val mode = queueMode.value
-        if (mode == PlaybackQueueMode.REPEAT_ONE || queue.value.size <= 1 && mode != PlaybackQueueMode.IN_ORDER) {
+        if (mode == PlaybackQueueMode.REPEAT_ONE) {
             handlingQueueAdvance = true
             controller.replayFromStart()
             handlingQueueAdvance = false
@@ -376,17 +473,9 @@ class PlayerActivity : ComponentActivity() {
         val fromHistory = playedHistory.removeLastOrNull()?.let { id ->
             queue.value.firstOrNull { it.id == id }
         }
-        val previous = fromHistory ?: previousInOrder(current) ?: return
+        val previousId = fromHistory?.id ?: QueueNavigator.previousId(current.id, queue.value.map { it.id })
+        val previous = previousId?.let { id -> queue.value.firstOrNull { it.id == id } } ?: return
         playQueueItem(previous, rememberCurrent = false)
-    }
-
-    private fun previousInOrder(current: MediaItemEntity): MediaItemEntity? {
-        val items = queue.value
-        if (items.isEmpty()) return null
-        if (items.size == 1) return items.first()
-        val index = items.indexOfFirst { it.id == current.id }
-        val previousIndex = if (index <= 0) items.lastIndex else index - 1
-        return items[previousIndex]
     }
 
     private fun playQueueItem(item: MediaItemEntity, rememberCurrent: Boolean) {
@@ -401,17 +490,18 @@ class PlayerActivity : ComponentActivity() {
         handlingQueueAdvance = true
         persistResumePosition()
         currentMedia.value = item
-        controller.loadMedia(item.filePath, 0L)
+        streamRefreshed = false
+        rememberShuffleNext(item, queue.value)
+        controller.loadMedia(item.filePath, 0L, title = item.title)
         handlingQueueAdvance = false
     }
 
     private fun rotateScreen() {
-        rotationStep = (rotationStep + 1) % 4
-        requestedOrientation = when (rotationStep) {
-            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            1 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            2 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
-            else -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        landscapeLocked = !landscapeLocked
+        requestedOrientation = if (landscapeLocked) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         }
     }
 
@@ -455,7 +545,11 @@ class PlayerActivity : ComponentActivity() {
             .setActions(actions)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(!isScreenLocked && playback.isPlaying)
+            builder.setAutoEnterEnabled(
+                !isScreenLocked &&
+                    playback.playWhenReady &&
+                    playback.playbackState != Player.STATE_ENDED
+            )
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
@@ -493,19 +587,21 @@ class PlayerActivity : ComponentActivity() {
         val item = currentMedia.value ?: return
         if (item.id <= 0L) return
         val pos = controller.exoPlayer.currentPosition.coerceAtLeast(0L)
-        lifecycleScope.launch {
+        app.appScope.launch {
             app.database.mediaDao().updatePlaybackPosition(item.id, pos)
         }
     }
 
-    private fun hideSystemBars() {
-        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-        insetsController.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        insetsController.hide(WindowInsetsCompat.Type.systemBars())
-    }
-
     companion object {
+        internal const val ACTION_TOGGLE = "toggle_playback"
+        internal const val ACTION_STOP = "stop_playback"
+        private const val SCREEN_LOCK_RECHECK_MS = 400L
+        @Volatile private var activePlayer: PlayerActivity? = null
+
+        internal fun dispatchPlaybackAction(action: String) {
+            activePlayer?.handlePlaybackAction(action)
+        }
+
         private const val EXTRA_MEDIA_ID = "extra_media_id"
         private const val EXTRA_MEDIA_PATH = "extra_media_path"
         private const val EXTRA_MEDIA_TITLE = "extra_media_title"
